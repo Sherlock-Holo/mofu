@@ -44,27 +44,31 @@ impl SouvlakiBackend {
         })
     }
 
-    fn map_event(event: MediaControlEvent) -> MediaSessionEvent {
+    fn map_event(event: MediaControlEvent) -> Option<MediaSessionEvent> {
         match event {
-            MediaControlEvent::Play => MediaSessionEvent::Play,
-            MediaControlEvent::Pause => MediaSessionEvent::Pause,
-            MediaControlEvent::Toggle => MediaSessionEvent::Toggle,
-            MediaControlEvent::Next => MediaSessionEvent::Next,
-            MediaControlEvent::Previous => MediaSessionEvent::Previous,
-            MediaControlEvent::Stop => MediaSessionEvent::Stop,
+            MediaControlEvent::Play => Some(MediaSessionEvent::Play),
+            MediaControlEvent::Pause => Some(MediaSessionEvent::Pause),
+            MediaControlEvent::Toggle => Some(MediaSessionEvent::Toggle),
+            MediaControlEvent::Next => Some(MediaSessionEvent::Next),
+            MediaControlEvent::Previous => Some(MediaSessionEvent::Previous),
+            MediaControlEvent::Stop => Some(MediaSessionEvent::Stop),
             MediaControlEvent::Seek(direction) => {
-                MediaSessionEvent::Seek(Self::map_seek_direction(direction))
+                Some(MediaSessionEvent::Seek(Self::map_seek_direction(direction)))
             }
-            MediaControlEvent::SeekBy(direction, amount) => {
-                MediaSessionEvent::SeekBy(Self::map_seek_direction(direction), amount)
-            }
+            MediaControlEvent::SeekBy(direction, amount) => Some(MediaSessionEvent::SeekBy(
+                Self::map_seek_direction(direction),
+                amount,
+            )),
             MediaControlEvent::SetPosition(MediaPosition(position)) => {
-                MediaSessionEvent::SetPosition(position)
+                Some(MediaSessionEvent::SetPosition(position))
             }
-            MediaControlEvent::SetVolume(volume) => MediaSessionEvent::SetVolume(volume),
-            MediaControlEvent::OpenUri(uri) => MediaSessionEvent::OpenUri(uri),
-            MediaControlEvent::Raise => MediaSessionEvent::Raise,
-            MediaControlEvent::Quit => MediaSessionEvent::Quit,
+            MediaControlEvent::SetVolume(volume) => Some(MediaSessionEvent::SetVolume(volume)),
+            MediaControlEvent::OpenUri(uri) => Some(MediaSessionEvent::OpenUri(uri)),
+            MediaControlEvent::Raise => Some(MediaSessionEvent::Raise),
+            MediaControlEvent::Quit => Some(MediaSessionEvent::Quit),
+            // `SetShuffle` is macOS/iOS-only and this player has no shuffle state.
+            // The enum is `non_exhaustive`, so later variants stay ignored too.
+            _ => None,
         }
     }
 
@@ -82,7 +86,11 @@ impl MediaSessionBackend for SouvlakiBackend {
         handler: Box<dyn Fn(MediaSessionEvent) + Send + 'static>,
     ) -> Result<(), MediaSessionError> {
         self.controls
-            .attach(move |event| handler(Self::map_event(event)))
+            .attach(move |event| {
+                if let Some(event) = Self::map_event(event) {
+                    handler(event);
+                }
+            })
             .map_err(|err| MediaSessionError::Backend(err.to_string()))
     }
 
