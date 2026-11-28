@@ -155,6 +155,8 @@ pub(crate) struct CpalOutput {
     /// Resampled (or passthrough) samples waiting for free ring slots.
     ring_pending: Vec<f32>,
     scratch: Vec<f32>,
+    /// Decoder PCM layout passed to [`Self::try_open`], not the device rate after resampling.
+    source_format: AudioFormat,
 }
 
 impl CpalOutput {
@@ -242,7 +244,13 @@ impl CpalOutput {
             converter,
             ring_pending: Vec::new(),
             scratch: Vec::new(),
+            source_format: format,
         })
+    }
+
+    /// Decoder PCM layout this stream was opened with.
+    pub(crate) fn source_format(&self) -> AudioFormat {
+        self.source_format
     }
 
     pub(crate) fn next_stream_event(&self) -> Option<CpalError> {

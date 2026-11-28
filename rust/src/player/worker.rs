@@ -10,6 +10,7 @@ use tracing::{error, warn};
 use super::command::PlayerCommand;
 use super::decoder::{DecodePacket, DecoderSession};
 use super::error::PlayerError;
+use super::format::AudioFormat;
 use super::output::{CpalOutput, WriteStatus};
 use super::queue::PlaybackQueue;
 use super::state::{PlaybackState, SharedProgress};
@@ -24,6 +25,10 @@ pub(crate) struct DecodeWorker {
     session: Option<DecoderSession>,
     output: Option<CpalOutput>,
     queue: PlaybackQueue,
+    /// Failures on the current track. Reset on a new file or an explicit Play.
+    output_recoveries: u32,
+    /// Dropped a stream this pass; wait one loop so ALSA can release the device.
+    reopen_after_yield: bool,
 }
 
 enum RecvCommand {
@@ -32,7 +37,26 @@ enum RecvCommand {
     Disconnected,
 }
 
+/// Result of inspecting the live output stream.
+enum OutputHealth {
+    Ready,
+    /// Stream was torn down; skip decode so the next recv can wait before reopen.
+    Dropped,
+}
+
+/// Whether the current CPAL stream can accept this decoder layout.
+enum OutputPrepare {
+    Reuse,
+    Open,
+    /// Format changed; the old stream is gone. Reopen on the next decode pass.
+    YieldUntilNextPass,
+}
+
 impl DecodeWorker {
+    /// Per-track reopen attempts after ALSA/CPAL failures. Reset when opening a
+    /// new file or when the user presses Play, so skips do not share one budget.
+    const OUTPUT_RECOVER_LIMIT: u32 = 8;
+
     pub(crate) fn spawn(
         cmd_rx: Receiver<PlayerCommand>,
         progress: Arc<SharedProgress>,
@@ -46,6 +70,8 @@ impl DecodeWorker {
                     session: None,
                     output: None,
                     queue: PlaybackQueue::new(),
+                    output_recoveries: 0,
+                    reopen_after_yield: false,
                 }
                 .run();
             })
@@ -61,9 +87,15 @@ impl DecodeWorker {
                 RecvCommand::Command(cmd) => self.handle_command(cmd),
             }
 
-            self.check_output_health();
+            if matches!(self.check_output_health(), OutputHealth::Dropped) {
+                continue;
+            }
 
             if !self.progress.state().is_playing() {
+                continue;
+            }
+
+            if self.take_reopen_yield() {
                 continue;
             }
 
@@ -91,8 +123,10 @@ impl DecodeWorker {
             };
         }
 
-        if ring_backlog {
-            return match self.cmd_rx.recv_timeout(Duration::from_millis(5)) {
+        // Pending ring, or a dropped stream waiting to reopen: yield so seek/pause
+        // stay responsive and device-busy retries are not a tight spin.
+        if ring_backlog || self.output.is_none() {
+            return match self.cmd_rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(cmd) => RecvCommand::Command(cmd),
                 Err(RecvTimeoutError::Timeout) => RecvCommand::None,
                 Err(RecvTimeoutError::Disconnected) => RecvCommand::Disconnected,
@@ -106,13 +140,11 @@ impl DecodeWorker {
         }
     }
 
-    fn check_output_health(&mut self) {
+    fn check_output_health(&mut self) -> OutputHealth {
         let Some(out) = self.output.as_ref() else {
-            return;
+            return OutputHealth::Ready;
         };
-        while let Some(err) = out.next_stream_event() {
-            warn!(%err, "cpal stream event");
-        }
+        Self::drain_stream_events(out);
         let xruns = out.take_xruns();
         if xruns > 0 {
             warn!(
@@ -121,14 +153,61 @@ impl DecodeWorker {
             );
         }
         if out.stream_failed() {
-            error!("audio stream failed; paused, next play will reopen the output");
-            self.pause_failed_output();
+            self.recover_failed_output();
+            return OutputHealth::Dropped;
+        }
+        OutputHealth::Ready
+    }
+
+    fn drain_stream_events(out: &CpalOutput) {
+        while let Some(err) = out.next_stream_event() {
+            warn!(%err, "cpal stream event");
         }
     }
 
-    fn pause_failed_output(&mut self) {
+    /// Tear down a dead stream and keep Playing until this track's reopen budget is spent.
+    fn recover_failed_output(&mut self) {
         self.output = None;
-        self.progress.set_state(PlaybackState::Paused);
+        self.note_output_failure();
+        if self.progress.state().is_playing()
+            && self.output_recoveries <= Self::OUTPUT_RECOVER_LIMIT
+        {
+            warn!(
+                recoveries = self.output_recoveries,
+                "audio stream failed; dropping output to reopen while playing"
+            );
+        }
+    }
+
+    /// Count one device failure on the current track; pause only after the budget is exhausted.
+    fn note_output_failure(&mut self) {
+        self.output_recoveries = self.output_recoveries.saturating_add(1);
+        if self.output_recoveries > Self::OUTPUT_RECOVER_LIMIT {
+            error!(
+                recoveries = self.output_recoveries,
+                "audio stream failed repeatedly; paused"
+            );
+            self.progress.set_state(PlaybackState::Paused);
+        }
+    }
+
+    fn take_reopen_yield(&mut self) -> bool {
+        let yield_now = self.reopen_after_yield;
+        self.reopen_after_yield = false;
+        yield_now
+    }
+
+    /// Drop a failed stream without consuming the per-track budget (user Play / new file).
+    fn discard_dead_output(&mut self) {
+        let Some(out) = self.output.as_ref() else {
+            return;
+        };
+        Self::drain_stream_events(out);
+        if !out.stream_failed() {
+            return;
+        }
+        self.output = None;
+        self.reopen_after_yield = true;
     }
 
     fn handle_command(&mut self, cmd: PlayerCommand) {
@@ -139,9 +218,10 @@ impl DecodeWorker {
             }
             PlayerCommand::Play { reply } => {
                 // A stream can fail while paused, when this worker is waiting
-                // for a command. Drop it before resuming so one click reopens.
-                self.check_output_health();
+                // for a command. Drop it and yield one loop so reopen is not immediate.
+                self.discard_dead_output();
                 if self.session.is_some() {
+                    self.output_recoveries = 0;
                     self.progress.set_state(PlaybackState::Playing);
                 }
                 let _ = reply.send(Ok(()));
@@ -259,8 +339,9 @@ impl DecodeWorker {
     }
 
     fn open_media(&mut self, open_path: PathBuf) -> Result<(), PlayerError> {
-        self.output = None;
         self.session = None;
+        self.output_recoveries = 0;
+        self.prepare_output_for_new_media();
         self.progress.reset_timing();
         self.progress.clear_metadata();
         match DecoderSession::open(&open_path) {
@@ -283,16 +364,39 @@ impl DecodeWorker {
     fn clear_media(&mut self, state: PlaybackState) {
         self.output = None;
         self.session = None;
+        self.output_recoveries = 0;
+        self.reopen_after_yield = false;
         self.progress.reset_timing();
         self.progress.clear_metadata();
         self.progress.set_state(state);
+    }
+
+    /// Keep a healthy stream (flush only). A failed stream is dropped, never flushed.
+    fn prepare_output_for_new_media(&mut self) {
+        if let Some(out) = self.output.as_ref() {
+            Self::drain_stream_events(out);
+        }
+        if self.output.as_ref().is_some_and(CpalOutput::stream_failed) {
+            self.output = None;
+            self.reopen_after_yield = true;
+            return;
+        }
+        if let Some(out) = self.output.as_mut() {
+            out.clear_buffered();
+        }
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
         let Some(active) = self.session.as_mut() else {
             return Ok(());
         };
-        if let Some(out) = self.output.as_mut() {
+        if let Some(out) = self.output.as_ref() {
+            Self::drain_stream_events(out);
+        }
+        if self.output.as_ref().is_some_and(CpalOutput::stream_failed) {
+            self.output = None;
+            self.reopen_after_yield = true;
+        } else if let Some(out) = self.output.as_mut() {
             out.clear_buffered();
         }
         match active.seek(position) {
@@ -348,19 +452,34 @@ impl DecodeWorker {
         }
     }
 
+    fn prepare_output_for_format(&mut self, format: AudioFormat) -> OutputPrepare {
+        match self.output.as_ref() {
+            Some(out) if out.source_format() == format => OutputPrepare::Reuse,
+            Some(_) => {
+                self.output = None;
+                OutputPrepare::YieldUntilNextPass
+            }
+            None => OutputPrepare::Open,
+        }
+    }
+
     fn write_decoded_samples(&mut self, interleaved: Vec<f32>, position_ms: u64) {
-        if self.output.is_none() {
-            let format = self
-                .session
-                .as_ref()
-                .expect("session present while writing samples")
-                .pcm_format();
-            match CpalOutput::try_open(format, self.progress.shared_volume()) {
-                Ok(opened) => self.output = Some(opened),
-                Err(err) => {
-                    error!(%err, "audio output open failed");
-                    self.progress.set_state(PlaybackState::Paused);
-                    return;
+        let format = self
+            .session
+            .as_ref()
+            .expect("session present while writing samples")
+            .pcm_format();
+        match self.prepare_output_for_format(format) {
+            OutputPrepare::YieldUntilNextPass => return,
+            OutputPrepare::Reuse => {}
+            OutputPrepare::Open => {
+                match CpalOutput::try_open(format, self.progress.shared_volume()) {
+                    Ok(opened) => self.output = Some(opened),
+                    Err(err) => {
+                        error!(%err, "audio output open failed");
+                        self.note_output_failure();
+                        return;
+                    }
                 }
             }
         }
@@ -382,7 +501,12 @@ impl DecodeWorker {
     }
 
     fn on_track_ended(&mut self) {
-        if let Some(out) = self.output.as_mut() {
+        if let Some(out) = self.output.as_ref() {
+            Self::drain_stream_events(out);
+        }
+        if self.output.as_ref().is_some_and(CpalOutput::stream_failed) {
+            self.output = None;
+        } else if let Some(out) = self.output.as_mut() {
             out.clear_buffered();
         }
         if let Some(active) = self.session.as_ref()
@@ -405,25 +529,107 @@ fn is_unexpected_eof(err: &PlayerError) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn output_failure_pauses_without_losing_track_or_position() {
+    fn fixture_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac")
+    }
+
+    fn worker_with_session() -> (DecodeWorker, Arc<SharedProgress>) {
         let (_, rx) = flume::unbounded();
         let (progress, _notify) = SharedProgress::new();
         let progress = Arc::new(progress);
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac");
-        let mut worker = DecodeWorker {
+        let worker = DecodeWorker {
             cmd_rx: rx,
             progress: progress.clone(),
-            session: Some(DecoderSession::open(&path).unwrap()),
+            session: Some(DecoderSession::open(&fixture_path()).unwrap()),
             output: None,
             queue: PlaybackQueue::new(),
+            output_recoveries: 0,
+            reopen_after_yield: false,
         };
+        (worker, progress)
+    }
+
+    #[test]
+    fn output_failure_drops_stream_and_keeps_playing() {
+        let (mut worker, progress) = worker_with_session();
         progress.set_position_ms(500);
         progress.set_state(PlaybackState::Playing);
-        worker.pause_failed_output();
-        assert_eq!(progress.state(), PlaybackState::Paused);
+        worker.recover_failed_output();
+        assert_eq!(progress.state(), PlaybackState::Playing);
         assert_eq!(progress.snapshot().position, Duration::from_millis(500));
         assert!(worker.session.is_some());
         assert!(worker.output.is_none());
+        assert_eq!(worker.output_recoveries, 1);
+    }
+
+    #[test]
+    fn repeated_output_failure_pauses() {
+        let (mut worker, progress) = worker_with_session();
+        worker.output_recoveries = DecodeWorker::OUTPUT_RECOVER_LIMIT;
+        progress.set_state(PlaybackState::Playing);
+        worker.recover_failed_output();
+        assert_eq!(progress.state(), PlaybackState::Paused);
+        assert!(worker.session.is_some());
+        assert!(worker.output.is_none());
+    }
+
+    #[test]
+    fn try_open_failure_under_limit_keeps_playing() {
+        let (mut worker, progress) = worker_with_session();
+        progress.set_state(PlaybackState::Playing);
+        worker.note_output_failure();
+        assert_eq!(progress.state(), PlaybackState::Playing);
+        assert_eq!(worker.output_recoveries, 1);
+    }
+
+    #[test]
+    fn open_media_resets_recovery_budget() {
+        let (mut worker, progress) = worker_with_session();
+        worker.output_recoveries = 5;
+        progress.set_state(PlaybackState::Playing);
+        worker.open_media(fixture_path()).unwrap();
+        assert_eq!(worker.output_recoveries, 0);
+        assert!(!worker.reopen_after_yield);
+    }
+
+    #[test]
+    fn missing_output_prepares_open_same_format() {
+        let (mut worker, _) = worker_with_session();
+        let format = worker.session.as_ref().unwrap().pcm_format();
+        assert!(matches!(
+            worker.prepare_output_for_format(format),
+            OutputPrepare::Open
+        ));
+        assert!(worker.output.is_none());
+    }
+
+    #[test]
+    fn healthy_check_does_not_reset_per_track_budget() {
+        let (mut worker, progress) = worker_with_session();
+        worker.output_recoveries = 3;
+        progress.set_state(PlaybackState::Playing);
+        assert!(matches!(worker.check_output_health(), OutputHealth::Ready));
+        assert_eq!(worker.output_recoveries, 3);
+    }
+
+    #[test]
+    fn play_resets_budget_and_starts_playback() {
+        let (mut worker, progress) = worker_with_session();
+        worker.output_recoveries = 7;
+        progress.set_state(PlaybackState::Paused);
+        let (reply, reply_rx) = flume::bounded(1);
+        worker.handle_command(PlayerCommand::Play { reply });
+        assert!(reply_rx.recv().unwrap().is_ok());
+        assert_eq!(progress.state(), PlaybackState::Playing);
+        assert_eq!(worker.output_recoveries, 0);
+        assert!(!worker.reopen_after_yield);
+    }
+
+    #[test]
+    fn reopen_yield_is_consumed_once() {
+        let (mut worker, _) = worker_with_session();
+        worker.reopen_after_yield = true;
+        assert!(worker.take_reopen_yield());
+        assert!(!worker.take_reopen_yield());
     }
 }
