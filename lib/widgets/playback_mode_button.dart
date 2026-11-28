@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/src/rust/api/player.dart';
 import 'package:yaru/yaru.dart';

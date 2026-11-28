@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/features/lyrics/lyrics_session_panel.dart';

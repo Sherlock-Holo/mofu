@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/collection/collection_controller.dart';
 import 'package:mofu/player/player_controller.dart';
@@ -10,7 +10,17 @@ import 'package:provider/provider.dart';
 ///
 /// 正在播放的信息只出现在底部 [PlaybackBar] 与播放详情页，避免与列表浏览混淆。
 class CurrentTrackHeader extends StatelessWidget {
-  const CurrentTrackHeader({super.key});
+  const CurrentTrackHeader({
+    super.key,
+    required this.searchOpen,
+    required this.onToggleSearch,
+  });
+
+  /// 搜索条是否展开。选中态只反映这一项，不订阅播放进度。
+  final bool searchOpen;
+
+  /// 展开或收起搜索条。
+  final VoidCallback onToggleSearch;
 
   @override
   Widget build(BuildContext context) {
@@ -93,7 +103,72 @@ class CurrentTrackHeader extends StatelessWidget {
                 icon: const Icon(Icons.play_arrow_rounded),
                 label: const Text('播放全部'),
               ),
+              const SizedBox(width: 8),
+              _PlaylistSearchButton(
+                open: searchOpen,
+                onPressed: playlist.songs.isEmpty ? null : onToggleSearch,
+              ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlaylistSearchButton extends StatelessWidget {
+  const _PlaylistSearchButton({required this.open, required this.onPressed});
+
+  final bool open;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      key: const ValueKey('playlist-search'),
+      tooltip: '搜索',
+      isSelected: open,
+      onPressed: onPressed,
+      icon: const Icon(Icons.search_rounded),
+      style: ButtonStyle(
+        animationDuration: const Duration(milliseconds: 180),
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return StrawberryCream.creamDeep.withValues(alpha: 0.45);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return StrawberryCream.strawberryMist;
+          }
+          return StrawberryCream.creamDeep;
+        }),
+        foregroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return StrawberryCream.wineMuted.withValues(alpha: 0.45);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return StrawberryCream.strawberry;
+          }
+          return StrawberryCream.wine;
+        }),
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.pressed)) {
+            return StrawberryCream.strawberry.withValues(alpha: 0.16);
+          }
+          if (states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.focused)) {
+            return StrawberryCream.strawberry.withValues(alpha: 0.08);
+          }
+          return null;
+        }),
+        fixedSize: const WidgetStatePropertyAll(Size(40, 40)),
+        iconSize: const WidgetStatePropertyAll(22),
+        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        shape: const WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(
+              Radius.circular(StrawberryCream.radiusSm),
+            ),
           ),
         ),
       ),

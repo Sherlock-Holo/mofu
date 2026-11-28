@@ -44,4 +44,11 @@
     <keyword>lyrics</keyword>
   </keywords>
   <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.1.0" date="2026-11-28">
+      <description>
+        <p>可以按歌曲、专辑或歌手搜索当前播放列表。</p>
+      </description>
+    </release>
+  </releases>
 </component>

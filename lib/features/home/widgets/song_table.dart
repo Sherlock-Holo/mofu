@@ -1,9 +1,11 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/collection/collection_controller.dart';
+import 'package:mofu/features/home/song_search.dart';
 import 'package:mofu/player/player_controller.dart';
 import 'package:mofu/src/rust/api/collection.dart';
 import 'package:mofu/widgets/cover_view.dart';
@@ -12,7 +14,28 @@ import 'package:provider/provider.dart';
 
 /// 可滚动表格化歌曲列表。
 class SongTable extends StatelessWidget {
-  const SongTable({super.key});
+  const SongTable({
+    super.key,
+    required this.query,
+    required this.searchOpen,
+    required this.searchController,
+    required this.searchFocusNode,
+    required this.onSearchChanged,
+    required this.onSearchFieldChanged,
+    required this.onSearchClose,
+    required this.onSearchClear,
+  });
+
+  /// 已经防抖、且仅在搜索展开时带上原文的查询。
+  final SongQuery query;
+
+  final bool searchOpen;
+  final TextEditingController searchController;
+  final FocusNode searchFocusNode;
+  final ValueChanged<String> onSearchChanged;
+  final ValueChanged<SongSearchField> onSearchFieldChanged;
+  final VoidCallback onSearchClose;
+  final VoidCallback onSearchClear;
 
   @override
   Widget build(BuildContext context) {
@@ -71,9 +94,12 @@ class SongTable extends StatelessWidget {
     }
 
     final selectedPlaylist = playlist;
+    final visible = <({int index, Song song})>[
+      for (var i = 0; i < songs.length; i++)
+        if (query.matches(songs[i])) (index: i, song: songs[i]),
+    ];
 
-    _SongRow buildRow(int index) {
-      final song = songs[index];
+    _SongRow buildRow(int index, Song song) {
       final playing = playingPath == song.path;
       return _SongRow(
         key: ValueKey(song.path),
@@ -105,14 +131,202 @@ class SongTable extends StatelessWidget {
 
     return Column(
       children: [
+        _SongSearchBar(
+          open: searchOpen,
+          field: query.field,
+          controller: searchController,
+          focusNode: searchFocusNode,
+          onChanged: onSearchChanged,
+          onFieldChanged: onSearchFieldChanged,
+          onClose: onSearchClose,
+          onClear: onSearchClear,
+        ),
         const _TableHeader(),
-        Expanded(
-          child: _FastScrollSongList(
-            itemCount: songs.length,
-            itemBuilder: (_, index) => buildRow(index),
+        if (visible.isEmpty)
+          const Expanded(child: Center(child: Text('没有匹配的歌曲')))
+        else
+          Expanded(
+            child: _FastScrollSongList(
+              itemCount: visible.length,
+              itemBuilder: (_, index) {
+                final entry = visible[index];
+                return buildRow(entry.index, entry.song);
+              },
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _SongSearchBar extends StatelessWidget {
+  const _SongSearchBar({
+    required this.open,
+    required this.field,
+    required this.controller,
+    required this.focusNode,
+    required this.onChanged,
+    required this.onFieldChanged,
+    required this.onClose,
+    required this.onClear,
+  });
+
+  final bool open;
+  final SongSearchField field;
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final ValueChanged<String> onChanged;
+  final ValueChanged<SongSearchField> onFieldChanged;
+  final VoidCallback onClose;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final duration = reduced
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    return ClipRect(
+      child: AnimatedAlign(
+        key: const ValueKey('playlist-search-reveal'),
+        duration: duration,
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        heightFactor: open ? 1 : 0,
+        child: AnimatedOpacity(
+          duration: duration,
+          curve: Curves.easeOutCubic,
+          opacity: open ? 1 : 0,
+          child: ExcludeFocus(
+            excluding: !open,
+            child: IgnorePointer(
+              ignoring: !open,
+              child: ExcludeSemantics(
+                excluding: !open,
+                child: _SongSearchFields(
+                  field: field,
+                  controller: controller,
+                  focusNode: focusNode,
+                  onChanged: onChanged,
+                  onFieldChanged: onFieldChanged,
+                  onClose: onClose,
+                  onClear: onClear,
+                ),
+              ),
+            ),
           ),
         ),
-      ],
+      ),
+    );
+  }
+}
+
+class _SongSearchFields extends StatelessWidget {
+  const _SongSearchFields({
+    required this.field,
+    required this.controller,
+    required this.focusNode,
+    required this.onChanged,
+    required this.onFieldChanged,
+    required this.onClose,
+    required this.onClear,
+  });
+
+  final SongSearchField field;
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final ValueChanged<String> onChanged;
+  final ValueChanged<SongSearchField> onFieldChanged;
+  final VoidCallback onClose;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = switch (field) {
+      SongSearchField.title => '搜索歌曲',
+      SongSearchField.album => '搜索专辑',
+      SongSearchField.artist => '搜索歌手',
+    };
+    return CallbackShortcuts(
+      bindings: {SingleActivator(LogicalKeyboardKey.escape): onClose},
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(28, 4, 28, 8),
+        child: Row(
+          children: [
+            SegmentedButton<SongSearchField>(
+              showSelectedIcon: false,
+              style: SegmentedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                backgroundColor: StrawberryCream.creamDeep,
+                foregroundColor: StrawberryCream.wine,
+                selectedForegroundColor: Colors.white,
+                selectedBackgroundColor: StrawberryCream.strawberry,
+                side: const BorderSide(color: StrawberryCream.strawberrySoft),
+                textStyle: Theme.of(context).textTheme.labelLarge,
+              ),
+              segments: const [
+                ButtonSegment(value: SongSearchField.title, label: Text('歌曲')),
+                ButtonSegment(value: SongSearchField.album, label: Text('专辑')),
+                ButtonSegment(value: SongSearchField.artist, label: Text('歌手')),
+              ],
+              selected: {field},
+              onSelectionChanged: (selection) =>
+                  onFieldChanged(selection.single),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) {
+                  final hasText = controller.text.isNotEmpty;
+                  const border = OutlineInputBorder(
+                    borderRadius: BorderRadius.all(
+                      Radius.circular(StrawberryCream.radiusSm),
+                    ),
+                    borderSide: BorderSide.none,
+                  );
+                  return TextField(
+                    key: const ValueKey('playlist-search-field'),
+                    controller: controller,
+                    focusNode: focusNode,
+                    onChanged: onChanged,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: StrawberryCream.wine,
+                    ),
+                    cursorColor: StrawberryCream.strawberry,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: StrawberryCream.creamDeep,
+                      hintText: hint,
+                      hintStyle: Theme.of(context).textTheme.bodyMedium,
+                      prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                      prefixIconColor: StrawberryCream.wineMuted,
+                      suffixIcon: hasText
+                          ? IconButton(
+                              key: const ValueKey('playlist-search-clear'),
+                              tooltip: '清除',
+                              onPressed: onClear,
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                            )
+                          : null,
+                      border: border,
+                      enabledBorder: border,
+                      focusedBorder: border,
+                      disabledBorder: border,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -1,11 +1,14 @@
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mofu/app/app.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/collection/collection_controller.dart';
+import 'package:mofu/features/home/playlist_browser.dart';
+import 'package:mofu/features/home/song_search.dart';
 import 'package:mofu/features/lyrics/lyrics_session_panel.dart';
 import 'package:mofu/features/now_playing/now_playing_page.dart';
 import 'package:mofu/features/now_playing/widgets/lyrics_panel.dart';
@@ -400,6 +403,12 @@ void main() {
 
       expect(find.text('这个列表还没有歌曲'), findsOneWidget);
       expect(find.text('添加音乐文件'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(const ValueKey('playlist-search')))
+            .onPressed,
+        isNull,
+      );
     });
 
     testWidgets('play all forwards playlist id to player', (tester) async {
@@ -414,6 +423,224 @@ void main() {
       await tester.pump();
 
       expect(player.recordedCommands, contains('playPlaylist:2:null:true'));
+    });
+
+    testWidgets('search filters after debounce and restores on clear', (
+      tester,
+    ) async {
+      final playlist = Playlist(
+        id: BigInt.one,
+        name: '本地音乐',
+        kind: PlaylistKind.directory,
+        directoryPath: '/music',
+        songs: [
+          _song(
+            path: '/music/a.mp3',
+            title: '草莓糖',
+            artist: 'AGA',
+            album: '奶油集',
+          ),
+          _song(
+            path: '/music/b.mp3',
+            title: '奶油云',
+            artist: '奶油乐队',
+            album: '甜点',
+          ),
+        ],
+      );
+      final collection = CollectionController.fake(
+        playlists: [playlist],
+        selectedId: BigInt.one,
+      );
+      final player = PlayerController.fake();
+
+      await _pumpApp(tester, collection: collection, player: player);
+
+      final reveal = find.byKey(const ValueKey('playlist-search-reveal'));
+      expect(tester.getSize(reveal).height, 0);
+
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(tester.getSize(reveal).height, greaterThan(0));
+
+      await tester.enterText(
+        find.byKey(const ValueKey('playlist-search-field')),
+        '奶油',
+      );
+      expect(find.text('草莓糖'), findsOneWidget);
+      expect(find.text('奶油云'), findsOneWidget);
+
+      await tester.pump(
+        PlaylistBrowser.debounce - const Duration(milliseconds: 1),
+      );
+      expect(find.text('草莓糖'), findsOneWidget);
+      expect(find.text('奶油云'), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.text('草莓糖'), findsNothing);
+      expect(find.text('奶油云'), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(SegmentedButton<SongSearchField>),
+          matching: find.text('专辑'),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('草莓糖'), findsOneWidget);
+      expect(find.text('奶油云'), findsNothing);
+      expect(find.text('没有匹配的歌曲'), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('playlist-search-clear')));
+      await tester.pump();
+      expect(find.text('草莓糖'), findsOneWidget);
+      expect(find.text('奶油云'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('playlist-search-field')),
+            )
+            .controller
+            ?.text,
+        isEmpty,
+      );
+    });
+
+    testWidgets('switching playlist closes search and clears the query', (
+      tester,
+    ) async {
+      final collection = CollectionController.fake(
+        playlists: [_directoryPlaylist(), _virtualPlaylist()],
+        selectedId: BigInt.one,
+      );
+      final player = PlayerController.fake();
+
+      await _pumpApp(tester, collection: collection, player: player);
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      await tester.enterText(
+        find.byKey(const ValueKey('playlist-search-field')),
+        '奶油',
+      );
+      await tester.pump(PlaylistBrowser.debounce);
+
+      collection.selectPlaylist(BigInt.from(2));
+      await tester.pump();
+
+      expect(find.text('午后茶'), findsOneWidget);
+      expect(find.text('奶油云'), findsNothing);
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('playlist-search-reveal')))
+            .height,
+        0,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('playlist-search-field')),
+            )
+            .controller
+            ?.text,
+        isEmpty,
+      );
+      expect(find.text('午后茶'), findsOneWidget);
+    });
+
+    testWidgets('search with no match keeps the bar and the empty message', (
+      tester,
+    ) async {
+      final collection = CollectionController.fake(
+        playlists: [_directoryPlaylist()],
+        selectedId: BigInt.one,
+      );
+      final player = PlayerController.fake();
+
+      await _pumpApp(tester, collection: collection, player: player);
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      await tester.enterText(
+        find.byKey(const ValueKey('playlist-search-field')),
+        '没有这首',
+      );
+      await tester.pump(PlaylistBrowser.debounce);
+
+      expect(find.text('没有匹配的歌曲'), findsOneWidget);
+      expect(find.text('草莓糖'), findsNothing);
+      expect(find.text('奶油云'), findsNothing);
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('playlist-search-reveal')))
+            .height,
+        greaterThan(0),
+      );
+    });
+
+    testWidgets('escape closes search and reopening filters immediately', (
+      tester,
+    ) async {
+      final collection = CollectionController.fake(
+        playlists: [_directoryPlaylist()],
+        selectedId: BigInt.one,
+      );
+      final player = PlayerController.fake();
+
+      await _pumpApp(tester, collection: collection, player: player);
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      await tester.enterText(
+        find.byKey(const ValueKey('playlist-search-field')),
+        '奶油',
+      );
+      await tester.pump(PlaylistBrowser.debounce);
+      expect(find.text('草莓糖'), findsNothing);
+      expect(find.text('奶油云'), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      expect(find.text('草莓糖'), findsOneWidget);
+      expect(find.text('奶油云'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('playlist-search-field')),
+            )
+            .controller
+            ?.text,
+        '奶油',
+      );
+
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('playlist-search-reveal')))
+            .height,
+        0,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('playlist-search')));
+      await tester.pump();
+
+      expect(find.text('草莓糖'), findsNothing);
+      expect(find.text('奶油云'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('playlist-search-field')),
+            )
+            .controller
+            ?.text,
+        '奶油',
+      );
     });
 
     testWidgets('clicking a song forwards its stable path', (tester) async {

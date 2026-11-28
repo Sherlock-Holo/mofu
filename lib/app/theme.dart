@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:yaru/theme.dart';
 
 /// Mofu 色板；控件造型由 Yaru 主题提供。

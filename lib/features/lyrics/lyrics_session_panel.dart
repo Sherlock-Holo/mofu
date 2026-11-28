@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mofu/app/theme.dart';
 import 'package:mofu/player/player_controller.dart';
 import 'package:mofu/src/rust/api/app.dart';
